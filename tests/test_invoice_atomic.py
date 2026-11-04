@@ -2,7 +2,7 @@ import pytest
 from unittest.mock import AsyncMock, patch
 from decimal import Decimal
 from dolibarr_mcp.config import Config
-from dolibarr_mcp.dolibarr_client import DolibarrClient
+from dolibarr_mcp.dolibarr_client import DolibarrAPIError, DolibarrClient
 from dolibarr_mcp import state as state_module
 from dolibarr_mcp.models import InvoiceLine
 from dolibarr_mcp.tools.invoices import register_invoice_tools
@@ -44,6 +44,28 @@ class TestInvoiceAtomic:
             "subprice": 100,
             "fk_product": 99
         }
+
+    async def test_add_invoice_line_takes_unit_from_product(self, client):
+        client.request = AsyncMock(side_effect=[{"id": 99, "fk_unit": "32"}, 123])
+
+        await client.add_invoice_line(invoice_id=1, desc="Test Line", qty=1, subprice=100, product_id=99)
+
+        assert client.request.await_args_list[-1].kwargs["data"]["fk_unit"] == "32"
+
+    async def test_add_invoice_line_keeps_explicit_unit(self, client):
+        client.request = AsyncMock(return_value=123)
+
+        await client.add_invoice_line(invoice_id=1, desc="Test Line", qty=1, subprice=100, product_id=99, fk_unit=7)
+
+        client.request.assert_awaited_once()
+        assert client.request.await_args.kwargs["data"]["fk_unit"] == 7
+
+    async def test_add_invoice_line_survives_failed_unit_lookup(self, client):
+        client.request = AsyncMock(side_effect=[DolibarrAPIError("not found"), 123])
+
+        await client.add_invoice_line(invoice_id=1, desc="Test Line", qty=1, subprice=100, product_id=99)
+
+        assert "fk_unit" not in client.request.await_args_list[-1].kwargs["data"]
 
     @patch('aiohttp.ClientSession.request')
     async def test_update_invoice_line(self, mock_request, client):

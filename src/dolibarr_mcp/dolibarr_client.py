@@ -485,7 +485,17 @@ class DolibarrClient:
         # Map product_id to fk_product if present
         if "product_id" in payload:
             payload["fk_product"] = payload.pop("product_id")
-            
+
+        # The API does not copy the unit from the product; without it the unit column stays empty on the document.
+        if payload.get("fk_product") and not payload.get("fk_unit"):
+            try:
+                product = await self.get_product_by_id(payload["fk_product"])
+            except DolibarrAPIError as e:
+                self.logger.warning(f"Unit of product {payload['fk_product']} not resolved: {e}")
+            else:
+                if isinstance(product, dict) and product.get("fk_unit"):
+                    payload["fk_unit"] = product["fk_unit"]
+
         return await self.request("POST", f"invoices/{invoice_id}/lines", data=payload)
 
     async def update_invoice_line(
