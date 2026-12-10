@@ -198,7 +198,7 @@ async def test_update_proposal_draft_succeeds(mock_client, proposal_tools_fns):
         cond_reglement_code=None, duree_validite=None,
     )
 
-    mock_client.update_proposal.assert_awaited_once_with(130, {"date": "2024-12-21"})
+    mock_client.update_proposal.assert_awaited_once_with(130, {"date": 1734782400})
     assert isinstance(result, ProposalResult)
 
 
@@ -527,3 +527,64 @@ async def test_invoice_line_model_omits_extrafields_when_none():
     data = line.model_dump(exclude_none=True)
     assert "rang" not in data
     assert "array_options" not in data
+
+
+def _day(ts: int) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+
+
+@pytest.mark.asyncio
+async def test_create_proposal_sends_date_as_timestamp(mock_client, proposal_tools_fns):
+    """10.12.2026 with 27 days validity ends on 06.01.2027 (Dolibarr: date + days * 86400)."""
+    mock_client.create_proposal.return_value = 140
+    mock_client.get_payment_modes.return_value = [{"id": "2", "code": "VIR"}]
+    mock_client.get_proposal_by_id.return_value = {
+        "id": 140, "ref": "(PROV140)", "socid": 10, "date": 1796904000,
+        "total_ht": Decimal("0"), "total_tva": Decimal("0"),
+        "total_ttc": Decimal("0"), "status": 0, "fk_project": None,
+    }
+
+    await proposal_tools_fns["create_proposal"](
+        customer_id=10, date="2026-12-10",
+        lines=None, project_id=None, payment_mode_id=None,
+        cond_reglement_code=None, duree_validite=27,
+    )
+
+    payload = mock_client.create_proposal.call_args[0][0]
+    assert isinstance(payload["date"], int)
+    assert _day(payload["date"]) == "2026-12-10"
+    end = payload["date"] + payload["duree_validite"] * 24 * 3600
+    assert _day(end) == "2027-01-06"
+
+
+@pytest.mark.asyncio
+async def test_update_proposal_sends_date_as_timestamp(mock_client, proposal_tools_fns):
+    """update_proposal sends date as timestamp next to the validity days."""
+    draft = {
+        "id": 140, "ref": "(PROV140)", "socid": 10, "date": 1796904000,
+        "total_ht": Decimal("0"), "total_tva": Decimal("0"),
+        "total_ttc": Decimal("0"), "status": 0, "fk_project": None,
+    }
+    mock_client.get_proposal_by_id.side_effect = [draft, draft]
+
+    await proposal_tools_fns["update_proposal"](
+        proposal_id=140, date="2026-12-10", payment_mode_id=None, project_id=None,
+        cond_reglement_code=None, duree_validite=27,
+    )
+
+    payload = mock_client.update_proposal.call_args[0][1]
+    assert _day(payload["date"]) == "2026-12-10"
+    assert _day(payload["date"] + payload["duree_validite"] * 86400) == "2027-01-06"
+
+
+@pytest.mark.asyncio
+async def test_create_proposal_rejects_bad_date(mock_client, proposal_tools_fns):
+    """A date that is not YYYY-MM-DD fails before anything is created."""
+    with pytest.raises(ValueError, match="expected YYYY-MM-DD"):
+        await proposal_tools_fns["create_proposal"](
+            customer_id=10, date="10.12.2026",
+            lines=None, project_id=None, payment_mode_id=1,
+            cond_reglement_code=None, duree_validite=27,
+        )
+    mock_client.create_proposal.assert_not_awaited()
