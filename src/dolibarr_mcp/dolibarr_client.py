@@ -167,6 +167,14 @@ class DolibarrClient:
                                 error_msg = error_details.get("message", error_msg)
                                 if "code" in error_details:
                                     error_msg = f"{error_msg} (Code: {error_details['code']})"
+                                # RestException details (third constructor argument)
+                                # land next to code and message.
+                                extra = {
+                                    k: v for k, v in error_details.items()
+                                    if k not in ("code", "message")
+                                }
+                                if extra:
+                                    error_msg = f"{error_msg} {json.dumps(extra, ensure_ascii=False, default=str)}"
                             elif isinstance(error_details, list):
                                 error_msg = "; ".join(str(e) for e in error_details)
                             else:
@@ -181,6 +189,12 @@ class DolibarrClient:
                             elif isinstance(errors, list):
                                 details = "; ".join(str(e) for e in errors)
                                 error_msg = f"{error_msg} [{details}]"
+                        # Restler outside production mode names the PHP file and
+                        # line that threw: often the only hint when Dolibarr's
+                        # own message is empty ("Bad Request: , Array").
+                        debug = response_data.get("debug")
+                        if isinstance(debug, dict) and debug.get("source"):
+                            error_msg = f"{error_msg} (source: {debug['source']})"
                     elif isinstance(response_data, str):
                         error_msg = response_data
 
@@ -614,14 +628,21 @@ class DolibarrClient:
         data: Optional[Dict[str, Any]] = None,
         **kwargs,
     ) -> Dict[str, Any]:
-        """Add a line to a proposal."""
+        """Add a line to a proposal.
+
+        Since Dolibarr 22 proposals split the route: POST {id}/line takes one
+        line (postLine), POST {id}/lines takes a list (postLines). A single
+        line object sent to /lines is iterated field by field and fails with
+        "Bad Request: , Array". Invoices and orders still take one line on
+        /lines.
+        """
         payload = self._merge_payload(data, **kwargs)
-        
+
         # Map product_id to fk_product if present
         if "product_id" in payload:
             payload["fk_product"] = payload.pop("product_id")
-            
-        return await self.request("POST", f"proposals/{proposal_id}/lines", data=payload)
+
+        return await self.request("POST", f"proposals/{proposal_id}/line", data=payload)
 
     async def update_proposal_line(
         self,

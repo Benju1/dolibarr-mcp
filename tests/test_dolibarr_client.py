@@ -111,6 +111,37 @@ class TestDolibarrClient:
             assert exc_info.value.status_code == 404
             assert "Object not found" in str(exc_info.value)
     
+    @pytest.mark.asyncio
+    @patch('aiohttp.ClientSession.request')
+    async def test_api_error_keeps_dolibarr_detail(self, mock_request):
+        """A 400 carries Dolibarr's details and the throwing source line."""
+        mock_response = AsyncMock()
+        mock_response.status = 400
+        mock_response.reason = "Bad Request"
+        mock_response.text.return_value = (
+            '{"error": {"code": 400, "message": "Bad Request: , Array", '
+            '"lineLabel": null},'
+            ' "debug": {"source": "api_proposals.class.php:535 at call stage",'
+            ' "stages": {"success": ["get"], "failure": ["call", "message"]}}}'
+        )
+        mock_request.return_value.__aenter__.return_value = mock_response
+
+        config = Config(
+            dolibarr_url="https://test.dolibarr.com/api/index.php",
+            api_key="test_key"
+        )
+
+        async with DolibarrClient(config) as client:
+            with pytest.raises(DolibarrAPIError) as exc_info:
+                await client.add_proposal_line(140, {"desc": "x"})
+
+        msg = str(exc_info.value)
+        assert exc_info.value.status_code == 400
+        assert "Bad Request: , Array (Code: 400)" in msg
+        assert '"lineLabel": null' in msg
+        assert "api_proposals.class.php:535" in msg
+        assert mock_request.call_args[0][1].endswith("/proposals/140/line")
+
     def test_url_building(self):
         """Test URL building functionality."""
         config = Config(
