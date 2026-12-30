@@ -403,7 +403,36 @@ async def test_add_payment_closed_cash_account_is_not_chosen(mock_client, invoic
     with pytest.raises(ValueError) as exc:
         await _pay(invoice_tools, payment_mode_id=4)
 
-    assert "ID 9" not in str(exc.value)
+    msg = str(exc.value)
+    assert "ID 9" not in msg
+    assert "ID 1" in msg and "ID 4" in msg
+    assert "cash" in msg
+    mock_client.add_payment_to_invoice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_payment_unknown_account_type_is_not_guessed(mock_client, invoice_tools):
+    """Accounts without a type are never matched by kind; the call aborts with the list."""
+    untyped_a = {"id": "1", "label": "First", "clos": "0"}
+    untyped_b = {"id": "2", "label": "Second", "clos": "0"}
+    mock_client.get_bank_accounts.return_value = [untyped_a, untyped_b]
+    mock_client.get_payment_modes.return_value = MODES
+
+    with pytest.raises(ValueError, match="account_id") as exc:
+        await _pay(invoice_tools, payment_mode_id=4)
+
+    assert "unknown" in str(exc.value)
+    mock_client.add_payment_to_invoice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_payment_unknown_mode_id_aborts_when_deriving_account(mock_client, invoice_tools):
+    """A payment mode ID missing from the dictionary aborts instead of being treated as non-cash."""
+    mock_client.get_bank_accounts.return_value = [CURRENT, CASH]
+    mock_client.get_payment_modes.return_value = MODES
+
+    with pytest.raises(ValueError, match="Payment mode ID 99"):
+        await _pay(invoice_tools, payment_mode_id=99)
     mock_client.add_payment_to_invoice.assert_not_awaited()
 
 

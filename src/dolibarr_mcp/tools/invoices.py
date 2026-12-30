@@ -21,12 +21,13 @@ ACCOUNT_TYPE_NAMES = {0: "savings", 1: "current", 2: "cash"}
 CASH_MODE_CODE = "LIQ"
 
 
-def _account_type(account: dict) -> int:
+def _account_type(account: dict) -> Optional[int]:
+    """Account type, or None if the response does not say (never guessed)."""
     value = account.get("type", account.get("courant"))
     try:
         return int(value)
     except (TypeError, ValueError):
-        return 1
+        return None
 
 
 def _account_is_open(account: dict) -> bool:
@@ -65,7 +66,10 @@ def _resolve_account_id(accounts: list, is_cash: bool) -> int:
             )
         return int(only["id"])
 
-    matching = [a for a in open_accounts if (_account_type(a) == ACCOUNT_TYPE_CASH) == is_cash]
+    matching = [
+        a for a in open_accounts
+        if _account_type(a) is not None and (_account_type(a) == ACCOUNT_TYPE_CASH) == is_cash
+    ]
     if len(matching) == 1:
         return int(matching[0]["id"])
 
@@ -325,9 +329,13 @@ def register_invoice_tools(mcp: FastMCP) -> None:
             modes = await client.get_payment_modes()
 
         if account_id is None:
-            mode_code = next(
-                (m.get("code") for m in modes if str(m.get("id")) == str(payment_mode_id)), None
-            )
+            mode = next((m for m in modes if str(m.get("id")) == str(payment_mode_id)), None)
+            if mode is None:
+                raise ValueError(
+                    f"Payment mode ID {payment_mode_id} not found in Dolibarr; "
+                    "cannot derive the account, please check the ID or specify account_id"
+                )
+            mode_code = mode.get("code")
             accounts = await client.get_bank_accounts()
             account_id = _resolve_account_id(accounts, is_cash=mode_code == CASH_MODE_CODE)
 
