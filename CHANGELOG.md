@@ -4,6 +4,11 @@ All notable changes to the Dolibarr MCP Server are documented here. The project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and adopts the
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
+## [Unreleased]
+
+### Changed
+- `add_payment_to_invoice` derives the bank account from the payment mode when `account_id` is omitted: cash (`LIQ`) goes to the only open cash account, other modes to the only open non-cash account, closed accounts are ignored. Ambiguous cases abort with the list of open accounts (ID and type). JAG-188
+
 ## [1.2.0] - 2026-02-22
 
 ### Added

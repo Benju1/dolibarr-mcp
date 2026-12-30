@@ -14,6 +14,69 @@ def _require_client() -> DolibarrClient:
     return get_client()
 
 
+# Dolibarr bank account types (Account::TYPE_*, REST field "type"): 0 savings, 1 current, 2 cash.
+ACCOUNT_TYPE_CASH = 2
+ACCOUNT_TYPE_NAMES = {0: "savings", 1: "current", 2: "cash"}
+# Payment mode code for cash ("Bar" / "Liquide"); a cash account only accepts this mode.
+CASH_MODE_CODE = "LIQ"
+
+
+def _account_type(account: dict) -> int:
+    value = account.get("type", account.get("courant"))
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _account_is_open(account: dict) -> bool:
+    value = account.get("clos", account.get("status"))
+    try:
+        return int(value) == 0
+    except (TypeError, ValueError):
+        return True
+
+
+def _describe_accounts(accounts: list) -> str:
+    return "\n".join(
+        f"  - ID {a['id']}: {a.get('label', a.get('ref', '?'))} "
+        f"({ACCOUNT_TYPE_NAMES.get(_account_type(a), 'unknown')})"
+        for a in accounts
+    )
+
+
+def _resolve_account_id(accounts: list, is_cash: bool) -> int:
+    """Pick the bank account for a payment from the payment mode (never guess).
+
+    Cash payments go to the only open cash account, all other modes to the only
+    open non-cash account. With a single open account overall it is used as is,
+    except a non-cash payment on a cash account (Dolibarr rejects that).
+    """
+    open_accounts = [a for a in accounts if _account_is_open(a)]
+    if not open_accounts:
+        raise ValueError("No open bank account configured in Dolibarr")
+
+    if len(open_accounts) == 1:
+        only = open_accounts[0]
+        if not is_cash and _account_type(only) == ACCOUNT_TYPE_CASH:
+            raise ValueError(
+                f"The only open account (ID {only['id']}) is a cash account, which accepts "
+                "cash payments only. Use payment mode LIQ or specify another account_id."
+            )
+        return int(only["id"])
+
+    matching = [a for a in open_accounts if (_account_type(a) == ACCOUNT_TYPE_CASH) == is_cash]
+    if len(matching) == 1:
+        return int(matching[0]["id"])
+
+    kind = "cash" if is_cash else "non-cash"
+    found = "none" if not matching else str(len(matching))
+    raise ValueError(
+        f"Cannot derive the account: {found} open {kind} account(s) for this payment mode, "
+        f"please specify account_id. Open accounts:\n" + _describe_accounts(open_accounts)
+    )
+
+
 def register_invoice_tools(mcp: FastMCP) -> None:
     """Register all invoice-related tools."""
     
@@ -222,8 +285,8 @@ def register_invoice_tools(mcp: FastMCP) -> None:
         invoice_id: int = Field(..., description="Invoice ID"),
         date: str = Field(..., description="Payment date (YYYY-MM-DD)"),
         amount: Optional[float] = Field(None, description="Payment amount. Omit to pay the full remaining amount; set for a partial payment (invoice stays open with the reduced remainder)."),
-        payment_mode_id: Optional[int] = Field(None, description="Payment mode ID. Auto-resolved to wire transfer if omitted."),
-        account_id: Optional[int] = Field(None, description="Bank account ID. Auto-resolved if only one account exists."),
+        payment_mode_id: Optional[int] = Field(None, description="Payment mode ID. Auto-resolved to wire transfer (VIR) if omitted. Use the cash mode (LIQ) for cash payments."),
+        account_id: Optional[int] = Field(None, description="Bank account ID. If omitted it is derived from the payment mode: cash (LIQ) to the only open cash account, any other mode to the only open non-cash account. Aborts with the list of accounts if ambiguous."),
         num_payment: Optional[str] = Field(None, description="Payment reference number"),
         comment: Optional[str] = Field(None, description="Comment stored on the payment record"),
         close_paid: bool = Field(True, description="Close invoice as paid if fully paid")
@@ -234,26 +297,20 @@ def register_invoice_tools(mcp: FastMCP) -> None:
         Without ``amount`` the full remaining amount is paid (POST invoices/{id}/payments).
         With ``amount`` a partial payment is recorded via invoices/paymentsdistributed;
         the invoice stays open with the remainder reduced accordingly.
-        Bank account and payment mode are auto-resolved when omitted:
-        - account_id: uses the sole bank account (errors if multiple exist)
-        - payment_mode_id: uses wire transfer (Virement/VIR)
+        Payment mode and bank account are auto-resolved when omitted:
+        - payment_mode_id: uses wire transfer (Virement/VIR); pass the cash mode (LIQ) for cash
+        - account_id: derived from the payment mode and the account type (Dolibarr field
+          ``type``: savings, current or cash). Cash (LIQ) goes to the only open cash account,
+          every other mode to the only open non-cash account. Closed accounts are ignored.
+          With a single open account overall that one is used, except a non-cash payment on
+          a cash account, which aborts. If no account or several match, the call aborts and
+          lists the open accounts with ID and type: repeat it with ``account_id``.
+        An explicit ``account_id`` is always used as given.
         """
         client = _require_client()
 
         if amount is not None and amount <= 0:
             raise ValueError("amount must be greater than 0")
-
-        if account_id is None:
-            accounts = await client.get_bank_accounts()
-            if len(accounts) == 1:
-                account_id = int(accounts[0]["id"])
-            elif len(accounts) == 0:
-                raise ValueError("No bank accounts configured in Dolibarr")
-            else:
-                labels = [f"  - ID {a['id']}: {a.get('label', a.get('ref', '?'))}" for a in accounts]
-                raise ValueError(
-                    f"Multiple bank accounts found, please specify account_id:\n" + "\n".join(labels)
-                )
 
         if payment_mode_id is None:
             modes = await client.get_payment_modes()
@@ -264,6 +321,15 @@ def register_invoice_tools(mcp: FastMCP) -> None:
                 payment_mode_id = int(modes[0]["id"])
             else:
                 raise ValueError("No payment modes configured in Dolibarr")
+        elif account_id is None:
+            modes = await client.get_payment_modes()
+
+        if account_id is None:
+            mode_code = next(
+                (m.get("code") for m in modes if str(m.get("id")) == str(payment_mode_id)), None
+            )
+            accounts = await client.get_bank_accounts()
+            account_id = _resolve_account_id(accounts, is_cash=mode_code == CASH_MODE_CODE)
 
         payload = {
             "datepaye": date,

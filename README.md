@@ -120,6 +120,20 @@ You can also start an HTTP server (SSE):
 uv run dolibarr-mcp serve --transport http --port 8000
 ```
 
+### Recording invoice payments
+
+`add_payment_to_invoice` needs a bank account. Without `account_id` it is derived from
+the payment mode and the account type Dolibarr reports (savings, current or cash):
+
+- Cash (payment mode code `LIQ`) goes to the only open cash account.
+- Every other payment mode goes to the only open account that is not a cash account.
+- Closed accounts are ignored. With a single open account overall, that one is used
+  (a non-cash payment on a cash account aborts, Dolibarr rejects it).
+- If no account or several accounts match, the call aborts and lists the open accounts
+  with ID and type. Repeat it with `account_id`. An explicit `account_id` is always used as given.
+
+The payment mode defaults to wire transfer (`VIR`), so pass the cash payment mode for cash.
+
 ### Test the Dolibarr credentials
 
 Use the CLI to test connectivity:
