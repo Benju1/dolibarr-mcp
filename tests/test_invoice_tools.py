@@ -311,6 +311,191 @@ async def test_add_payment_partial_uses_distributed_endpoint(mock_client, invoic
     })
 
 
+MODES = [
+    {"id": "2", "code": "VIR"},
+    {"id": "4", "code": "LIQ"},
+    {"id": "6", "code": "CB"},
+]
+CURRENT = {"id": "1", "label": "Current account", "type": "1", "clos": "0", "status": "0"}
+CASH = {"id": "2", "label": "Cash desk", "type": "2", "clos": "0", "status": "0"}
+
+
+async def _pay(invoice_tools, **kwargs):
+    args = dict(
+        invoice_id=10, date="2026-01-15", amount=None, payment_mode_id=None,
+        account_id=None, num_payment=None, comment=None, close_paid=True,
+    )
+    args.update(kwargs)
+    return await invoice_tools["add_payment_to_invoice"](**args)
+
+
+@pytest.mark.asyncio
+async def test_add_payment_cash_mode_picks_the_cash_account(mock_client, invoice_tools):
+    """Payment mode LIQ goes to the only open cash account when two accounts exist."""
+    mock_client.get_bank_accounts.return_value = [CURRENT, CASH]
+    mock_client.get_payment_modes.return_value = MODES
+    mock_client.add_payment_to_invoice.return_value = 5
+
+    await _pay(invoice_tools, payment_mode_id=4)
+
+    payload = mock_client.add_payment_to_invoice.await_args.args[1]
+    assert payload["accountid"] == 2
+    assert payload["paymentid"] == 4
+
+
+@pytest.mark.asyncio
+async def test_add_payment_default_mode_picks_the_non_cash_account(mock_client, invoice_tools):
+    """Default mode (wire transfer) goes to the only open non-cash account."""
+    mock_client.get_bank_accounts.return_value = [CASH, CURRENT]
+    mock_client.get_payment_modes.return_value = MODES
+    mock_client.add_payment_to_invoice.return_value = 5
+
+    await _pay(invoice_tools)
+
+    assert mock_client.add_payment_to_invoice.await_args.args[1]["accountid"] == 1
+
+
+@pytest.mark.asyncio
+async def test_add_payment_other_mode_picks_the_non_cash_account(mock_client, invoice_tools):
+    """Any non-cash mode (e.g. card) goes to the only open non-cash account."""
+    mock_client.get_bank_accounts.return_value = [CURRENT, CASH]
+    mock_client.get_payment_modes.return_value = MODES
+    mock_client.add_payment_to_invoice.return_value = 5
+
+    await _pay(invoice_tools, payment_mode_id=6)
+
+    assert mock_client.add_payment_to_invoice.await_args.args[1]["accountid"] == 1
+
+
+@pytest.mark.asyncio
+async def test_add_payment_account_resolution_applies_to_partial_payments(mock_client, invoice_tools):
+    """The account is derived for the paymentsdistributed path as well."""
+    mock_client.get_bank_accounts.return_value = [CURRENT, CASH]
+    mock_client.get_payment_modes.return_value = MODES
+    mock_client.add_distributed_payment.return_value = 6
+
+    await _pay(invoice_tools, payment_mode_id=4, amount=50.0)
+
+    assert mock_client.add_distributed_payment.await_args.args[0]["accountid"] == 2
+
+
+@pytest.mark.asyncio
+async def test_add_payment_closed_accounts_do_not_count(mock_client, invoice_tools):
+    """A closed second account is ignored: the single open account is used, whatever its kind."""
+    closed = {"id": "3", "label": "Old account", "type": "1", "clos": "1", "status": "1"}
+    mock_client.get_bank_accounts.return_value = [closed, CURRENT]
+    mock_client.get_payment_modes.return_value = MODES
+    mock_client.add_payment_to_invoice.return_value = 5
+
+    await _pay(invoice_tools, payment_mode_id=4)
+
+    assert mock_client.add_payment_to_invoice.await_args.args[1]["accountid"] == 1
+
+
+@pytest.mark.asyncio
+async def test_add_payment_closed_cash_account_is_not_chosen(mock_client, invoice_tools):
+    """Cash payment with two open bank accounts and only a closed cash account lists accounts and aborts."""
+    closed_cash = {"id": "9", "label": "Closed cash", "type": "2", "clos": "1", "status": "1"}
+    other = {"id": "4", "label": "Second account", "type": "0", "clos": "0", "status": "0"}
+    mock_client.get_bank_accounts.return_value = [CURRENT, other, closed_cash]
+    mock_client.get_payment_modes.return_value = MODES
+
+    with pytest.raises(ValueError) as exc:
+        await _pay(invoice_tools, payment_mode_id=4)
+
+    assert "ID 9" not in str(exc.value)
+    mock_client.add_payment_to_invoice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_payment_ambiguous_accounts_abort_with_list(mock_client, invoice_tools):
+    """Two open non-cash accounts for a transfer: abort, list ID, kind and label, never guess."""
+    second = {"id": "3", "label": "Second account", "type": "0", "clos": "0", "status": "0"}
+    mock_client.get_bank_accounts.return_value = [CURRENT, CASH, second]
+    mock_client.get_payment_modes.return_value = MODES
+
+    with pytest.raises(ValueError) as exc:
+        await _pay(invoice_tools)
+
+    msg = str(exc.value)
+    assert "account_id" in msg
+    assert "ID 1" in msg and "Current account" in msg
+    assert "ID 2" in msg and "Cash desk" in msg
+    assert "ID 3" in msg and "Second account" in msg
+    assert "cash" in msg and "current" in msg and "savings" in msg
+    mock_client.add_payment_to_invoice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_payment_two_cash_accounts_abort(mock_client, invoice_tools):
+    """Cash payment with two open cash accounts aborts."""
+    cash2 = {"id": "5", "label": "Second cash desk", "type": "2", "clos": "0", "status": "0"}
+    mock_client.get_bank_accounts.return_value = [CURRENT, CASH, cash2]
+    mock_client.get_payment_modes.return_value = MODES
+
+    with pytest.raises(ValueError, match="account_id"):
+        await _pay(invoice_tools, payment_mode_id=4)
+    mock_client.add_payment_to_invoice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_payment_single_cash_account_rejects_transfer(mock_client, invoice_tools):
+    """Only one account and it is a cash desk: a non-cash payment aborts with a clear message."""
+    mock_client.get_bank_accounts.return_value = [CASH]
+    mock_client.get_payment_modes.return_value = MODES
+
+    with pytest.raises(ValueError, match="cash"):
+        await _pay(invoice_tools)
+    mock_client.add_payment_to_invoice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_payment_single_cash_account_accepts_cash(mock_client, invoice_tools):
+    """Only one account and it is a cash desk: cash payment works."""
+    mock_client.get_bank_accounts.return_value = [CASH]
+    mock_client.get_payment_modes.return_value = MODES
+    mock_client.add_payment_to_invoice.return_value = 5
+
+    await _pay(invoice_tools, payment_mode_id=4)
+
+    assert mock_client.add_payment_to_invoice.await_args.args[1]["accountid"] == 2
+
+
+@pytest.mark.asyncio
+async def test_add_payment_single_account_keeps_todays_behaviour_for_cash(mock_client, invoice_tools):
+    """Only one account and it is a bank account: cash payment is booked there, as before."""
+    mock_client.get_bank_accounts.return_value = [CURRENT]
+    mock_client.get_payment_modes.return_value = MODES
+    mock_client.add_payment_to_invoice.return_value = 5
+
+    await _pay(invoice_tools, payment_mode_id=4)
+
+    assert mock_client.add_payment_to_invoice.await_args.args[1]["accountid"] == 1
+
+
+@pytest.mark.asyncio
+async def test_add_payment_no_open_account_aborts(mock_client, invoice_tools):
+    """No open account at all aborts with a clear message."""
+    closed = {"id": "3", "label": "Old account", "type": "1", "clos": "1", "status": "1"}
+    mock_client.get_bank_accounts.return_value = [closed]
+    mock_client.get_payment_modes.return_value = MODES
+
+    with pytest.raises(ValueError, match="No open bank account"):
+        await _pay(invoice_tools)
+
+
+@pytest.mark.asyncio
+async def test_add_payment_explicit_account_is_used_as_given(mock_client, invoice_tools):
+    """An explicit account_id is used unchanged, even for a transfer on the cash account."""
+    mock_client.get_payment_modes.return_value = MODES
+    mock_client.add_payment_to_invoice.return_value = 5
+
+    await _pay(invoice_tools, account_id=2)
+
+    mock_client.get_bank_accounts.assert_not_awaited()
+    assert mock_client.add_payment_to_invoice.await_args.args[1]["accountid"] == 2
+
+
 @pytest.mark.asyncio
 async def test_add_payment_rejects_non_positive_amount(mock_client, invoice_tools):
     """add_payment_to_invoice raises ValueError for amount <= 0 before any API call."""
