@@ -161,6 +161,8 @@ class InvoiceResult(DolibarrBaseModel):
     ref: str = Field(..., description="Invoice reference")
     socid: int = Field(..., description="Customer ID")
     date: int = Field(..., description="Invoice date timestamp")
+    date_lim_reglement: Optional[int] = Field(None, description="Due date timestamp")
+    cond_reglement_code: Optional[str] = Field(None, description="Payment terms code (e.g. 'RECEP')")
     total_ht: ScientificDecimal = Field(..., description="Total net amount")
     total_tva: ScientificDecimal = Field(..., description="Total VAT amount")
     total_ttc: ScientificDecimal = Field(..., description="Total gross amount")
@@ -171,6 +173,11 @@ class InvoiceResult(DolibarrBaseModel):
     note_public: Optional[str] = Field(None, description="Public note (visible on PDF)")
     note_private: Optional[str] = Field(None, description="Private note (internal only)")
     lines: Optional[list[InvoiceLineResult]] = Field(None, description="Invoice line items")
+
+    @field_validator("date_lim_reglement", mode="before")
+    @classmethod
+    def _empty_due_date_to_none(cls, value: Any) -> Any:
+        return None if value == "" else value
 
 
 class ProductResult(DolibarrBaseModel):

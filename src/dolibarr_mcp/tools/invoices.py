@@ -5,6 +5,7 @@ from typing import List, Optional
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ..dates import date_to_timestamp
 from ..dolibarr_client import DolibarrClient
 from ..models import InvoiceResult, InvoiceLine
 
@@ -101,7 +102,7 @@ def register_invoice_tools(mcp: FastMCP) -> None:
         # 1. Create invoice header
         payload = {
             "socid": customer_id,
-            "date": date,
+            "date": date_to_timestamp(date),
             "type": 0,  # Standard invoice
             "statut": 0  # Draft
         }
@@ -232,22 +233,33 @@ def register_invoice_tools(mcp: FastMCP) -> None:
         note_public: Optional[str] = Field(None, description="Public note (visible on PDF)"),
         note_private: Optional[str] = Field(None, description="Private note (internal only)")
     ) -> int:
-        """Update an existing invoice (draft only)."""
+        """Update an existing invoice (draft only).
+
+        A new date or new payment terms also set the due date again (invoice
+        date plus payment terms), as in the Dolibarr web interface.
+        """
         client = _require_client()
 
+        # Dolibarr applies the fields in payload order and calculates the due date
+        # only when it reaches cond_reglement_id, from the date and the terms code
+        # known by then. So: date first, then the code, then the ID.
         payload = {}
         if date:
-            payload["date"] = date
+            payload["date"] = date_to_timestamp(date)
         if payment_mode_id:
             payload["mode_reglement_id"] = payment_mode_id
         if cond_reglement_code is not None:
             terms = await client.get_payment_terms()
             match = next((t for t in terms if t.get("code") == cond_reglement_code), None)
             if match:
+                payload["cond_reglement_code"] = cond_reglement_code
                 payload["cond_reglement_id"] = int(match["id"])
             else:
                 codes = [t.get("code") for t in terms]
                 raise ValueError(f"Unknown payment terms code '{cond_reglement_code}'. Available: {codes}")
+        elif date:
+            invoice = await client.get_invoice_by_id(invoice_id)
+            payload["cond_reglement_id"] = int(invoice.get("cond_reglement_id") or 0)
         if note_public is not None:
             payload["note_public"] = note_public
         if note_private is not None:

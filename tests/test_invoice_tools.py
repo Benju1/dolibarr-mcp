@@ -212,7 +212,9 @@ async def test_update_invoice_resolves_payment_terms(mock_client, invoice_tools)
     )
 
     assert result == 42
-    mock_client.update_invoice.assert_awaited_once_with(42, {"cond_reglement_id": 3})
+    mock_client.update_invoice.assert_awaited_once_with(
+        42, {"cond_reglement_code": "30D", "cond_reglement_id": 3}
+    )
 
 
 @pytest.mark.asyncio
@@ -222,7 +224,7 @@ async def test_update_invoice_unknown_payment_terms_raises(mock_client, invoice_
 
     with pytest.raises(ValueError, match="Unknown payment terms code"):
         await invoice_tools["update_invoice"](
-            invoice_id=42, cond_reglement_code="NOPE"
+            invoice_id=42, date=None, cond_reglement_code="NOPE"
         )
 
     mock_client.update_invoice.assert_not_awaited()
