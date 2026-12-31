@@ -15,6 +15,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and adopts th
 
 ### Fixed
 - `create_invoice` and `update_invoice` send the invoice date as a timestamp. With a date string Dolibarr calculated the due date 1970-01-02. JAG-251
+- `update_invoice` returns the invoice ID. It reported an output validation error although the change was saved. JAG-251
 
 ## [1.2.0] - 2026-02-22
 

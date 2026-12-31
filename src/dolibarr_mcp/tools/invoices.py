@@ -259,7 +259,7 @@ def register_invoice_tools(mcp: FastMCP) -> None:
                 raise ValueError(f"Unknown payment terms code '{cond_reglement_code}'. Available: {codes}")
         elif date:
             invoice = await client.get_invoice_by_id(invoice_id)
-            payload["cond_reglement_id"] = int(invoice.get("cond_reglement_id") or 0)
+            payload["cond_reglement_id"] = int(invoice["cond_reglement_id"] or 0)
         if note_public is not None:
             payload["note_public"] = note_public
         if note_private is not None:
@@ -268,7 +268,9 @@ def register_invoice_tools(mcp: FastMCP) -> None:
         if not payload:
             return invoice_id
 
-        return await client.update_invoice(invoice_id, payload)
+        # Dolibarr answers with the whole invoice, the tool returns the ID.
+        await client.update_invoice(invoice_id, payload)
+        return invoice_id
 
     @mcp.tool()
     async def validate_invoice(

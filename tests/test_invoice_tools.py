@@ -604,7 +604,7 @@ class FakeDolibarr:
             self.invoice[field] = value
             if field == "cond_reglement_id":
                 self.invoice["date_lim_reglement"] = self._calculate_due_date()
-        return invoice_id
+        return {"id": str(invoice_id), **self.invoice}  # PUT answers with the whole invoice
 
     async def get(self, invoice_id):
         return dict(self.invoice)
@@ -667,8 +667,9 @@ async def test_update_invoice_due_date_follows_date_and_terms(mock_client, invoi
         "note_public": None, "note_private": None, **change,
     }
 
-    await invoice_tools["update_invoice"](invoice_id=289, **arguments)
+    result = await invoice_tools["update_invoice"](invoice_id=289, **arguments)
 
+    assert result == 289
     assert dolibarr.days == days
 
 
