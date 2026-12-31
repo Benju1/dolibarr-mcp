@@ -1,7 +1,9 @@
 """Tests for Invoice MCP Tools."""
 
+import re
 import sys
 import os
+from datetime import datetime, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 
 import pytest
@@ -546,3 +548,154 @@ async def test_get_invoice_payments_calls_client(mock_client, invoice_tools):
 
     assert result == payments
     mock_client.get_invoice_payments.assert_awaited_once_with(282)
+
+
+# --- Due date (JAG-251) ------------------------------------------------------
+#
+# Rebuilt from Dolibarr 22.0.0. The due date is computed in PHP as
+# ``$this->date + nbjour * 86400`` (commoninvoice.class.php,
+# calculate_date_lim_reglement). For the string "2026-12-29" PHP takes the
+# leading number 2026, so one day later is 88426 s = 1970-01-02.
+
+PAYMENT_TERMS = [
+    {"id": "1", "code": "RECEP", "nbjour": "1"},
+    {"id": "2", "code": "30D", "nbjour": "30"},
+]
+
+
+def _php_int(value) -> int:
+    """PHP arithmetic on a value: a string counts with its leading number."""
+    match = re.match(r"\s*\d+", str(value))
+    return int(match.group()) if match else 0
+
+
+def _day(value) -> str:
+    """Day Dolibarr stores: it accepts a timestamp or a YYYY-MM-DD string."""
+    if isinstance(value, str) and re.match(r"\d+-\d+-\d+", value):
+        return value[:10]
+    return datetime.fromtimestamp(int(value), tz=timezone.utc).date().isoformat()
+
+
+class FakeDolibarr:
+    """Due date behaviour of POST and PUT /invoices, fields applied in order."""
+
+    def __init__(self, **invoice):
+        self.invoice = invoice
+
+    def _calculate_due_date(self):
+        # The code wins over the ID; after a fetch the code is the stored one.
+        term = next((t for t in PAYMENT_TERMS if t["code"] == self.invoice.get("cond_reglement_code")), None)
+        if term is None:
+            term_id = self.invoice.get("cond_reglement_id")
+            term = next((t for t in PAYMENT_TERMS if t["id"] == str(term_id)), None)
+        if term is None:
+            return self.invoice["date"]
+        return _php_int(self.invoice["date"]) + int(term["nbjour"]) * 86400
+
+    async def create(self, payload):
+        self.invoice = dict(payload)
+        self.invoice["date_lim_reglement"] = payload.get("date_lim_reglement") or self._calculate_due_date()
+        return 289
+
+    async def update(self, invoice_id, payload):
+        for field, value in payload.items():
+            self.invoice[field] = value
+            if field == "cond_reglement_id":
+                self.invoice["date_lim_reglement"] = self._calculate_due_date()
+        return invoice_id
+
+    async def get(self, invoice_id):
+        return dict(self.invoice)
+
+    def attach(self, client):
+        client.get_payment_terms.return_value = PAYMENT_TERMS
+        client.create_invoice.side_effect = self.create
+        client.update_invoice.side_effect = self.update
+        client.get_invoice_by_id.side_effect = self.get
+
+    @property
+    def days(self):
+        return _day(self.invoice["date"]), _day(self.invoice["date_lim_reglement"])
+
+
+def _stored_invoice(code="RECEP", term_id="1"):
+    """Invoice of 23.12.2026, due on 24.12.2026, as Dolibarr returns it."""
+    return FakeDolibarr(
+        date=1797984000, date_lim_reglement=1798070400,
+        cond_reglement_id=term_id, cond_reglement_code=code,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code, due", [
+    ("RECEP", "2026-12-30"),
+    ("30D", "2027-01-28"),
+    (None, "2026-12-29"),
+])
+async def test_create_invoice_due_date_follows_date_and_terms(mock_client, invoice_tools, code, due):
+    """A new invoice is due at invoice date plus payment terms, not in 1970."""
+    dolibarr = FakeDolibarr()
+    dolibarr.attach(mock_client)
+
+    await invoice_tools["create_invoice"](
+        customer_id=1, date="2026-12-29", lines=None, project_id=None, payment_mode_id=None,
+        cond_reglement_code=code, note_public=None, note_private=None,
+    )
+
+    assert dolibarr.days == ("2026-12-29", due)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored, change, days", [
+    # Moving the date moves the due date, as in the Dolibarr web interface.
+    (("RECEP", "1"), {"date": "2026-12-29"}, ("2026-12-29", "2026-12-30")),
+    (("30D", "2"), {"date": "2026-12-29"}, ("2026-12-29", "2027-01-28")),
+    ((None, "0"), {"date": "2026-12-29"}, ("2026-12-29", "2026-12-29")),
+    # New terms count, not the ones stored before.
+    (("RECEP", "1"), {"cond_reglement_code": "30D"}, ("2026-12-23", "2027-01-22")),
+    (("RECEP", "1"), {"date": "2026-12-29", "cond_reglement_code": "30D"}, ("2026-12-29", "2027-01-28")),
+    # Neither date nor terms: the due date stays.
+    (("RECEP", "1"), {"note_public": "x"}, ("2026-12-23", "2026-12-24")),
+])
+async def test_update_invoice_due_date_follows_date_and_terms(mock_client, invoice_tools, stored, change, days):
+    dolibarr = _stored_invoice(*stored)
+    dolibarr.attach(mock_client)
+    arguments = {
+        "date": None, "payment_mode_id": None, "cond_reglement_code": None,
+        "note_public": None, "note_private": None, **change,
+    }
+
+    await invoice_tools["update_invoice"](invoice_id=289, **arguments)
+
+    assert dolibarr.days == days
+
+
+@pytest.mark.asyncio
+async def test_invoice_rejects_bad_date(mock_client, invoice_tools):
+    """A date that is not YYYY-MM-DD fails before anything is written."""
+    with pytest.raises(ValueError, match="expected YYYY-MM-DD"):
+        await invoice_tools["create_invoice"](
+            customer_id=1, date="29.12.2026", lines=None, cond_reglement_code=None
+        )
+    with pytest.raises(ValueError, match="expected YYYY-MM-DD"):
+        await invoice_tools["update_invoice"](
+            invoice_id=289, date="29.12.2026", cond_reglement_code=None
+        )
+    mock_client.create_invoice.assert_not_awaited()
+    mock_client.update_invoice.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw, expected", [(86400, 86400), ("", None), (None, None)])
+async def test_get_invoice_shows_due_date_and_terms(mock_client, invoice_tools, raw, expected):
+    """The due date is part of the result, so a wrong one is visible when verifying."""
+    mock_client.get_invoice_by_id.return_value = {
+        "id": 289, "ref": "000445", "socid": 1, "date": 1798502400,
+        "date_lim_reglement": raw, "cond_reglement_code": "RECEP",
+        "total_ht": "0", "total_tva": "0", "total_ttc": "0", "paye": 0, "status": 0,
+    }
+
+    result = await invoice_tools["get_invoice_by_id"](invoice_id=289)
+
+    assert result.date_lim_reglement == expected
+    assert result.cond_reglement_code == "RECEP"
