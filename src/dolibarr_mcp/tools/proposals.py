@@ -1,12 +1,12 @@
 """Proposal/Quote tools for Dolibarr MCP Server."""
 
-from datetime import date as _date, datetime, timezone
 from typing import List, Optional
 from decimal import Decimal
 
 from fastmcp import FastMCP
 from pydantic import Field
 
+from ..dates import date_to_timestamp
 from ..dolibarr_client import DolibarrClient
 from ..models import ProposalResult, ProposalLine, InvoiceLine
 
@@ -15,21 +15,6 @@ def _require_client() -> DolibarrClient:
     """Ensure client is initialized and return it."""
     from ..state import get_client
     return get_client()
-
-
-def _date_to_timestamp(value: str) -> int:
-    """Turn a YYYY-MM-DD date into the Unix timestamp Dolibarr expects.
-
-    Dolibarr computes the end of validity as date + duree_validite * 86400
-    (propal.class.php create and update). A date string there yields a
-    nonsense end date. Noon UTC keeps the calendar day in every time zone
-    Dolibarr may render it in.
-    """
-    try:
-        day = _date.fromisoformat(value)
-    except (TypeError, ValueError) as e:
-        raise ValueError(f"Invalid date '{value}', expected YYYY-MM-DD") from e
-    return int(datetime(day.year, day.month, day.day, 12, tzinfo=timezone.utc).timestamp())
 
 
 def register_proposal_tools(mcp: FastMCP) -> None:
@@ -87,7 +72,7 @@ def register_proposal_tools(mcp: FastMCP) -> None:
         # 1. Create proposal header
         payload = {
             "socid": customer_id,
-            "date": _date_to_timestamp(date),
+            "date": date_to_timestamp(date),
             "statut": 0  # Draft status
         }
 
@@ -157,7 +142,7 @@ def register_proposal_tools(mcp: FastMCP) -> None:
 
         payload = {}
         if date is not None:
-            payload["date"] = _date_to_timestamp(date)
+            payload["date"] = date_to_timestamp(date)
         if payment_mode_id is not None:
             payload["mode_reglement_id"] = payment_mode_id
         if project_id is not None:
